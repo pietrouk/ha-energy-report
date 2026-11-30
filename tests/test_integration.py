@@ -893,3 +893,87 @@ async def test_half_hourly_prices_survive_weeks_and_months(hass: HomeAssistant, 
         statistics_during_period, hass, hour - timedelta(hours=1), hour + timedelta(hours=2), {cost_id},
         "hour", None, {"change"})
     assert rows == {}
+
+
+async def test_inverter_loss_counted_with_the_battery_in_every_hour(hass: HomeAssistant, world) -> None:
+    """With an efficiency set, the inverter's loss comes out of the house the
+    same way from five-minute statistics, from the hourly record, from an hour
+    recorded before discharge_value was, and after the efficiency is changed -
+    so weeks, months and their comparisons stay like for like."""
+    from homeassistant.components.recorder import get_instance
+    from homeassistant.components.recorder.db_schema import StatisticsShortTerm
+    from homeassistant.components.recorder.models import StatisticMeanType
+    from homeassistant.helpers import entity_registry as er
+    from pytest_homeassistant_custom_component.components.recorder.common import (
+        async_wait_recording_done,
+    )
+
+    entry = await _setup(hass, delivery="none", inverter_efficiency=92)
+    rate_id = er.async_get(hass).async_get_entity_id("sensor", DOMAIN, f"{entry.entry_id}_import_rate")
+    hour = dt_util.utcnow().replace(minute=0, second=0, microsecond=0) - timedelta(hours=3)
+
+    def meta(entity_id, energy):
+        return {"mean_type": StatisticMeanType.NONE if energy else StatisticMeanType.ARITHMETIC,
+                "has_sum": energy, "name": None, "source": "recorder", "statistic_id": entity_id,
+                "unit_class": "energy" if energy else None, "unit_of_measurement": "kWh" if energy else None}
+
+    # The first half hour the battery runs the house, 0.2 kWh off its counter
+    # every five minutes at 34.53p; the second it charges, 0.5 kWh on its
+    # counter for 0.55 from the grid at 9.4p.
+    slots = [hour + timedelta(minutes=5 * n) for n in range(-1, 12)]
+    out = [0.2 * min(max(n + 1, 0), 6) for n in range(-1, 12)]
+    into = [0.5 * max(n - 5, 0) for n in range(-1, 12)]
+    grid = [0.55 * max(n - 5, 0) for n in range(-1, 12)]
+    for entity_id, sums in (("sensor.batt_out", out), ("sensor.batt_in", into), ("sensor.grid_in", grid)):
+        get_instance(hass).async_import_statistics(
+            meta(entity_id, True), [{"start": at, "state": s, "sum": s} for at, s in zip(slots, sums)],
+            StatisticsShortTerm)
+    get_instance(hass).async_import_statistics(
+        meta(rate_id, False), [{"start": at, "mean": 0.3453 if at < hour + timedelta(minutes=30) else 0.094}
+                               for at in slots], StatisticsShortTerm)
+    await async_wait_recording_done(hass)
+
+    charging = 3.0 * (1 / 0.92 - 1)
+    discharging = 1.2 * 0.08
+    want = {"house": round(1.5 - charging - discharging, 3),
+            "inverter_loss": round(charging + discharging, 3),
+            "grid_to_house": round(0.3 - charging, 3),
+            "grid_to_battery": round(3.0 + charging, 3),
+            "home_value": round((1.2 - discharging) * 0.3453, 4),
+            "battery_cost": round((3.0 + charging) * 0.094, 4)}
+
+    async def weekly():
+        result = await hass.services.async_call(
+            DOMAIN, "generate", {"period": "weekly", "start": hour - timedelta(hours=1),
+                                 "end": hour + timedelta(hours=2)}, blocking=True, return_response=True)
+        return {key: result[key] for key in want}
+
+    assert await weekly() == want, "from five-minute statistics"
+
+    ledger = hass.data[DOMAIN][entry.entry_id]["ledger"]
+    assert await ledger.update() == 1
+    await async_wait_recording_done(hass)
+    assert await weekly() == want, "from the hourly record"
+
+    # An hour recorded by 1.8.0 has no discharge_value; it is estimated from
+    # the hour's own prices.
+    done = __import__("asyncio").Event()
+    get_instance(hass).async_clear_statistics(
+        [f"{DOMAIN}:{entry.entry_id.lower()}_discharge_value"],
+        on_done=lambda: hass.loop.call_soon_threadsafe(done.set))
+    await done.wait()
+    await async_wait_recording_done(hass)
+    assert await weekly() == want, "from an hour recorded before discharge_value"
+
+    # A new efficiency applies to every recorded hour, with nothing rebuilt.
+    hass.config_entries.async_update_entry(entry, options={**entry.options, "inverter_efficiency": 95})
+    await hass.async_block_till_done()
+    assert await hass.data[DOMAIN][entry.entry_id]["ledger"].update() == 0
+    again = await weekly()
+    assert again["inverter_loss"] == round(3.0 * (1 / 0.95 - 1) + 1.2 * 0.05, 3)
+
+    # And none at all reports everything as measured.
+    hass.config_entries.async_update_entry(entry, options={**entry.options, "inverter_efficiency": 100})
+    await hass.async_block_till_done()
+    plain = await weekly()
+    assert (plain["house"], plain["inverter_loss"]) == (1.5, 0.0)

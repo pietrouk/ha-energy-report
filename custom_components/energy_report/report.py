@@ -35,15 +35,27 @@ Two things are wrong if worked out over a whole period:
 2. What it was worth. An Octopus saving session lifts the import rate for one
    hour; a half-hourly tariff moves it all day. Each kWh is priced at the rate
    recorded for its own bucket.
+
+THE INVERTER'S LOSS
+
+A battery's counters usually sit on its own side of the inverter: what went
+into the cells and what came out of them. The grid meter is on the other side.
+So the energy the inverter loses converting - several percent each way - is in
+none of the counters, and the house load, being whatever the counters leave
+over, takes it all: a house drawing 120 W overnight reads 500 W while the
+battery charges at 4.5 kW. inverter_losses() moves an estimate of it, from a
+configured efficiency, out of the house and into the battery: the grid energy
+the battery's charging really took, and the battery output that never reached
+the house. What was paid does not change; who used it does.
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass, fields
+from dataclasses import dataclass, fields, replace
 from datetime import datetime
 
 __all__ = ["Bucket", "Totals", "add_totals", "battery_sales", "choose_fallback", "first_peak",
-           "sales_by_time", "sales_parts", "scheduled_price", "summarise"]
+           "inverter_losses", "sales_by_time", "sales_parts", "scheduled_price", "summarise"]
 
 
 @dataclass(frozen=True)
@@ -101,9 +113,17 @@ class Totals:
     battery_export_value: float = 0.0
     house_cost: float = 0.0
     battery_cost: float = 0.0
+    # Everything the battery discharged, each kWh at the import rate of its
+    # bucket: what inverter_losses() needs to price the discharging loss
+    # exactly, whatever the efficiency, from totals added up long before.
+    discharge_value: float = 0.0
 
     priced_buckets: int = 0
     unpriced_buckets: int = 0
+
+    # Set only by inverter_losses(), never recorded: the energy it took out of
+    # the house load and gave to the battery.
+    inverter_loss: float = 0.0
 
     @property
     def home_supplied(self) -> float:
@@ -239,6 +259,7 @@ def summarise(
         t.battery_export_value += f["b2g"] * er
         t.house_cost += f["g2h"] * ir
         t.battery_cost += f["g2b"] * ir
+        t.discharge_value += discharged * ir
 
         if priced:
             t.priced_buckets += 1
@@ -246,6 +267,47 @@ def summarise(
             t.unpriced_buckets += 1
 
     return t
+
+
+def inverter_losses(t: Totals, efficiency: float | None) -> Totals:
+    """The period with the inverter's estimated loss moved from the house to
+    the battery. `efficiency` is a fraction, each way; None, or 1 and above,
+    leaves the totals as they are.
+
+    Charging, the battery's counter saw efficiency × what was drawn from the
+    grid for it, so the rest of that draw - grid_to_battery × (1/efficiency - 1)
+    - was not the house's: it moves from grid_to_house to grid_to_battery, with
+    its cost. Discharging, the house got efficiency × what the counter says
+    left the battery, so (1 - efficiency) of it comes off battery_to_house and
+    the house-load value. Battery export is measured at the meter and stays.
+
+    Both are linear in the bucket totals - the charging loss costs exactly
+    (1/efficiency - 1) × battery_cost, the discharging loss is worth exactly
+    (1 - efficiency) × discharge_value - so the correction is the same applied
+    to a whole period as bucket by bucket, and needs nothing but what the hourly
+    record keeps. The only limit is that it never takes more from the house
+    than the house was shown to get."""
+    if not efficiency or not 0 < efficiency < 1:
+        return t
+    out = replace(t)
+    gain = 1.0 / efficiency - 1.0
+    lost = 1.0 - efficiency
+
+    # Each loss and its money scaled down together where the limit binds.
+    charging = min(t.grid_to_battery * gain, max(t.grid_to_house, 0.0))
+    charging_cost = t.battery_cost * charging / t.grid_to_battery if charging > 0 else 0.0
+    discharging = min(t.discharged * lost, max(t.battery_to_house, 0.0))
+    discharging_value = t.discharge_value * discharging / t.discharged if discharging > 0 else 0.0
+
+    out.grid_to_house -= charging
+    out.grid_to_battery += charging
+    out.house_cost -= charging_cost
+    out.battery_cost += charging_cost
+    out.battery_to_house -= discharging
+    out.home_value -= discharging_value
+    out.house -= charging + discharging
+    out.inverter_loss += charging + discharging
+    return out
 
 
 def first_peak(readings: list[tuple[datetime, float]],

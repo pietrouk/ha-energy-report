@@ -33,6 +33,12 @@ CONF_BATTERY_SOC: Final = "battery_soc"
 # and what was lost: over a month the level ends near where it began, so
 # almost all of that difference is loss.
 CONF_BATTERY_CAPACITY: Final = "battery_capacity"
+# --- optional: the inverter's efficiency each way, in %. Battery counters sit
+# on the battery's side of the inverter, so what it loses converting lands in
+# the house load, which is worked out as whatever the counters leave over.
+# Below 100 the reports move an estimate of it to the battery. 100, or unset,
+# leaves everything as measured.
+CONF_INVERTER_EFFICIENCY: Final = "inverter_efficiency"
 
 # --- rates. Any entity whose state is a number: a tariff sensor, or something
 # like predbat.rates that is not in the sensor domain at all and so gets no

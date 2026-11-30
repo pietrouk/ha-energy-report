@@ -111,6 +111,8 @@ Telegram; other messaging methods get plain text.
   - 🔄 cycles: what the battery supplied, divided by its capacity
   - 🌡️ what was lost charging and discharging, and the round trip efficiency
     (with the battery capacity and a battery level sensor)
+  - 🔌 how much of the house load was really the inverter's loss, now counted
+    with the battery (with an inverter efficiency set)
   - 🏠 the house load, and how much of it ran on solar and the battery
 - **Grid prices**: each import and export at its own average price, split by
   where it went or came from. The amounts add up to the Bill's lines and to
@@ -248,6 +250,41 @@ Left in, churn would show as a grid charge *and* an export, and hunting would
 look like the battery selling. In practice each amounts to a few hundredths of a
 kWh up to about 0.2 kWh a day.
 
+### The inverter's loss
+
+Most batteries count energy on their own side of the inverter: what went into
+the cells and what came out. The grid meter is on the other side. What the
+inverter loses converting, several percent each way, is in neither, so the
+house load, being whatever the counters leave over, takes all of it. On one
+system the house drew 120 W overnight but read 500 W while the battery charged
+at 4.5 kW, and about a quarter of a week's "house load" was really the inverter.
+
+Set **Inverter efficiency** (under Energy entities) and the reports move an
+estimate of that loss to the battery:
+
+- **charging from the grid**: the battery's counter saw the efficiency times
+  what was drawn for it, so the rest of that draw, and its cost, moves from the
+  house's import to the battery's
+- **discharging**: the house got the efficiency times what left the battery, so
+  the rest comes off what the battery gave the house, and off the house load
+  saved. Battery exports are measured at the meter and don't change.
+
+The bill, and what was imported and exported, stay exactly as they were: only
+who used the energy changes. House load drops, the house's import price
+usually rises (the cheap overnight energy was mostly the battery's), the
+battery's charged and supplied figures are taken at the grid side of the
+inverter, and the 🌡️ round trip becomes the whole system's. A 🔌 line says how
+much was moved.
+
+The hourly record keeps the flows as measured, and the loss is worked out when
+a report is read, so a new efficiency applies at once to every week, month and
+comparison, old or new, with nothing rebuilt. Somewhere around 92-95% is
+typical; one way to find yours is to compare the house load at night while the
+battery charges from the grid with the house load at night while it sits idle.
+Empty or 100 reports everything as measured.
+
+### Adding up
+
 Every line adds up: each total is the sum of the parts printed beside it, and
 each flow reads the same wherever it appears. Solar's "into the battery" is the
 battery's "from solar". To guarantee that, each flow is rounded once and every
@@ -289,6 +326,7 @@ rejects one rather than let the report silently return zeros.
 | Solar power | no | watts, `state_class: measurement`; adds the peak to the solar line |
 | Battery level | no | %, a battery-class sensor; adds the peak charge to the daily report, and the start, end and lowest levels to the Telegram highlights |
 | Battery capacity | no | usable kWh; with the battery level, splits what was stored from what was lost, and adds cycles and losses to the Telegram highlights |
+| Inverter efficiency | no | %, each way; below 100, the inverter's loss is counted with the battery rather than the house. See [The inverter's loss](#the-inverters-loss) |
 
 There's no house-load field. House load is calculated from the counters above,
 which keeps it in step with them inside every five-minute bucket.
@@ -486,7 +524,7 @@ it); the totals `solar`, `house`, `imported`,
 `solar_to_battery`, `solar_to_grid`, `battery_to_house`, `battery_to_grid`,
 `grid_to_house`, `grid_to_battery`) and the noise terms (`battery_churn`,
 `grid_hunting`); `battery_level_start` and `battery_level_end` (with a battery level sensor); the money (`home_value`, `export_value`, `house_cost`,
-`battery_cost`, `total_earnings`, `standing_charge`, `bill_total`,
+`battery_cost`, `inverter_loss`, `inverter_efficiency`, `total_earnings`, `standing_charge`, `bill_total`,
 `octopoints`, `octopoints_change`,
 `arbitrage`); and `covered_percent`,
 `peak_watts`, `peak_at`, `battery_peak_percent`, `battery_peak_at`,

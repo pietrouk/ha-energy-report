@@ -931,6 +931,139 @@ for trial in range(300):
         broken.append(trial)
 check("300 random days add up", broken, [])
 
+print("\n== the inverter's loss")
+inverter_losses, add_totals = _report.inverter_losses, _report.add_totals
+fields = [f.name for f in _report.fields(Totals)]
+
+
+def same(a, b):
+    """Every field equal, to a micro-unit."""
+    return [name for name in fields if abs(getattr(a, name) - getattr(b, name)) > 1e-9]
+
+
+# One night's five minutes at 4.5 kW into the battery's counter: 5.2 kW from
+# the grid, of which the house really used 120 W.
+night = Bucket(imported=5.2 / 12, charged=4.5 / 12, import_rate=0.094)
+raw_night = summarise([night])
+moved = inverter_losses(raw_night, 0.92)
+check("as measured, the house took the conversion loss", round(raw_night.house * 12000), 700)
+check("at 92% the charging loss moves to the battery",
+      round((raw_night.house - moved.house) * 12000), round(4500 * (1 / 0.92 - 1)))
+check("what was drawn for the battery is what its counter saw, over the efficiency",
+      round(moved.grid_to_battery * 12000), round(4500 / 0.92))
+check("its cost moves with it, at the rate it was bought at",
+      round(moved.battery_cost / moved.grid_to_battery, 4), 0.094)
+check("the inverter loss is recorded", round(moved.inverter_loss * 12000), 391)
+check("no efficiency leaves the totals as they are", same(inverter_losses(raw_night, None), raw_night), [])
+check("100% leaves them as they are", same(inverter_losses(raw_night, 1.0), raw_night), [])
+
+# The evening: 2 kW out of the battery's counter, the house getting 92% of it.
+evening = Bucket(discharged=2.0 / 12, import_rate=0.3453)
+raw_evening = summarise([evening])
+lit = inverter_losses(raw_evening, 0.92)
+check("discharging, the house got the efficiency's share",
+      round(lit.battery_to_house * 12000), round(2000 * 0.92))
+check("and only that is valued as house load saved",
+      round(lit.home_value, 6), round(2.0 / 12 * 0.92 * 0.3453, 6))
+exporting = summarise([Bucket(discharged=5.2 / 12, exported=4.5 / 12, import_rate=0.094, export_rate=0.2)])
+sold = inverter_losses(exporting, 0.92)
+check("an export is measured at the meter, so it stays", (
+      round(sold.battery_to_grid, 9), round(sold.export_value, 9)),
+      (round(exporting.battery_to_grid, 9), round(exporting.export_value, 9)))
+
+
+
+def realistic(rng):
+    """A bucket as a real system records it: a house drawing something, the
+    battery charging from the grid with the conversion loss in the import,
+    or discharging with the house taking at least the loss - so no single
+    bucket meets the limit."""
+    house = rng.uniform(0.005, 0.05)
+    mode = rng.choice(["charge", "discharge", "export", "solar"])
+    rate = rng.choice([0.094, 0.3453, 0.0])
+    if mode == "charge":
+        charged = rng.uniform(0.05, 0.4)
+        return Bucket(imported=house + charged * 1.2, charged=charged, import_rate=rate, export_rate=0.15)
+    if mode == "discharge":
+        return Bucket(discharged=house * 1.2, import_rate=rate, export_rate=0.15)
+    if mode == "export":
+        sold = rng.uniform(0.05, 0.4)
+        return Bucket(discharged=(sold + house) * 1.2, exported=sold, import_rate=rate, export_rate=0.25)
+    pv = rng.uniform(0, 0.3)
+    return Bucket(pv=pv, imported=max(house - pv, 0), exported=max(pv - house, 0), import_rate=rate,
+                  export_rate=0.15)
+
+
+rng = random.Random(31)
+exact = []
+for trial in range(200):
+    buckets = [realistic(rng) for _ in range(rng.randint(1, 288))]
+    efficiency = rng.choice([0.85, 0.92, 0.95, 0.99])
+    whole = inverter_losses(summarise(buckets), efficiency)
+    parts = add_totals(*(inverter_losses(summarise([b]), efficiency) for b in buckets))
+    if diff := same(whole, parts):
+        exact.append((trial, diff))
+check("a whole period corrected at once is the sum of its buckets corrected", exact, [])
+
+rng = random.Random(23)
+negative, bill_moved, earnings_off = [], [], []
+for trial in range(400):
+    buckets = [Bucket(pv=round(rng.uniform(0, 0.4), 3) * (rng.random() < 0.5),
+                      imported=round(rng.uniform(0, 0.45), 3) * (rng.random() < 0.5),
+                      exported=round(rng.uniform(0, 0.4), 3) * (rng.random() < 0.3),
+                      charged=round(rng.uniform(0, 0.4), 3) * (rng.random() < 0.4),
+                      discharged=round(rng.uniform(0, 0.45), 3) * (rng.random() < 0.4),
+                      import_rate=rng.choice([0.094, 0.3453, 0.0, -0.05, None]),
+                      export_rate=rng.choice([0.12, 0.2143, -0.01, None]))
+               for _ in range(rng.randint(1, 288))]
+    efficiency = rng.choice([0.85, 0.92, 0.95, 0.99])
+    raw = summarise(buckets, 0.2547, 0.12)
+    whole = inverter_losses(raw, efficiency)
+    if min(whole.house, whole.grid_to_house, whole.battery_to_house) < -1e-9:
+        negative.append(trial)
+    if (abs((whole.house_cost + whole.battery_cost - whole.export_value)
+            - (raw.house_cost + raw.battery_cost - raw.export_value)) > 1e-9
+            or abs((whole.grid_to_house + whole.grid_to_battery) - (raw.grid_to_house + raw.grid_to_battery)) > 1e-9):
+        bill_moved.append(trial)
+    if abs(round(whole.house - (whole.solar_to_house + whole.battery_to_house + whole.grid_to_house), 9)) > 1e-9:
+        earnings_off.append(trial)
+check("never takes the house below nothing", negative, [])
+check("the bill, the import and the export never change", bill_moved, [])
+check("the house is still solar + battery + grid", earnings_off, [])
+
+# Five hours of it: 60 buckets.
+whole_night = inverter_losses(summarise([night] * 60), 0.92)
+check("the sentences say what was moved", line_with(plain(render(whole_night, "daily", "x", efficiency=92)), "2.0 kWh"),
+      "2.0 kWh lost in the inverter (92% efficient), counted with the battery, not the house")
+check("the tables do too", line_with(plain(render_tables(whole_night, "daily", "x", efficiency=92)), "🔌"),
+      "🔌 2.0 kWh lost in the inverter (92% efficient), counted with the battery, not the house")
+check("nothing said without an efficiency", "inverter" in render(summarise([night] * 60), "daily", "x"), False)
+check("nor when the loss rounds to nothing", "inverter" in render(moved, "daily", "x", efficiency=92), False)
+
+rng = random.Random(29)
+broken = []
+for trial in range(300):
+    buckets = [Bucket(pv=round(rng.uniform(0, 0.4), 3) * (rng.random() < 0.6),
+                      imported=round(rng.uniform(0, 0.45), 3) * (rng.random() < 0.4),
+                      exported=round(rng.uniform(0, 0.4), 3) * (rng.random() < 0.3),
+                      charged=round(rng.uniform(0, 0.4), 3) * (rng.random() < 0.4),
+                      discharged=round(rng.uniform(0, 0.4), 3) * (rng.random() < 0.4),
+                      import_rate=rng.choice([0.094, 0.3453, 0.0, -0.05, None]),
+                      export_rate=rng.choice([0.12, 0.2143, -0.01, None]))
+               for _ in range(rng.randint(1, 288))]
+    efficiency = rng.choice([85, 92, 95])
+    totals = inverter_losses(summarise(buckets, 0.2547, 0.12), efficiency / 100)
+    msg = render(totals, rng.choice(["daily", "weekly"]), "x", efficiency=efficiency,
+                 standing=rng.choice([None, 0.4242]),
+                 levels=rng.choice([None, (20.0, 74.0), (95.0, 12.5)]), capacity=15.0)
+    before = failures
+    with contextlib.redirect_stdout(io.StringIO()):
+        invariants(f"trial {trial}", msg)
+        adds_up(f"trial {trial}", msg)
+    if failures > before:
+        broken.append(trial)
+check("300 random days with an efficiency still add up", broken, [])
+
 print()
 if failures:
     print(f"{failures} check(s) failed")

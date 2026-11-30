@@ -54,6 +54,7 @@ from .const import (
     CONF_IMPORT_ENERGY,
     CONF_IMPORT_RATE,
     CONF_IMPORT_RATE_LOWER,
+    CONF_INVERTER_EFFICIENCY,
     CONF_MONTHLY_TIME,
     CONF_NOTIFY_ENTITIES,
     CONF_NOTIFY_SERVICE,
@@ -116,6 +117,9 @@ def _energy_schema(defaults: dict[str, Any]) -> vol.Schema:
             vol.Optional(CONF_BATTERY_SOC, description=_suggest(defaults, CONF_BATTERY_SOC)): LEVEL_SELECTOR,
             vol.Optional(CONF_BATTERY_CAPACITY, description=_suggest(defaults, CONF_BATTERY_CAPACITY)): NumberSelector(
                 NumberSelectorConfig(min=0, max=1000, step="any", mode="box", unit_of_measurement="kWh")
+            ),
+            vol.Optional(CONF_INVERTER_EFFICIENCY, description=_suggest(defaults, CONF_INVERTER_EFFICIENCY)): NumberSelector(
+                NumberSelectorConfig(min=50, max=100, step="any", mode="box", unit_of_measurement="%")
             ),
         }
     )
@@ -267,6 +271,9 @@ def summary(hass: HomeAssistant, entry_id: str, config: dict[str, Any]) -> dict[
         energy.append(f"battery level {config.get(CONF_BATTERY_SOC)}")
     if config.get(CONF_BATTERY_CAPACITY):
         energy.append(f"battery capacity {config[CONF_BATTERY_CAPACITY]:g} kWh")
+    efficiency = config.get(CONF_INVERTER_EFFICIENCY)
+    if efficiency and efficiency < 100:
+        energy.append(f"inverter {efficiency:g}% efficient, its loss counted with the battery")
 
     return {
         "delivery": delivery,

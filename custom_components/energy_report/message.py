@@ -240,6 +240,15 @@ def _figures(t: Totals, has_battery: bool) -> _Figures:
     )
 
 
+def _loss_text(t: Totals, efficiency: float | None) -> str | None:
+    """'7.5 kWh lost in the inverter (92% efficient), counted with the battery,
+    not the house', or None when no efficiency is set or nothing was moved."""
+    if not efficiency or _r(t.inverter_loss) <= 0:
+        return None
+    return (f"{_kwh(_r(t.inverter_loss))} kWh lost in the inverter ({efficiency:g}% efficient), "
+            "counted with the battery, not the house")
+
+
 def _stored(f: _Figures, levels: tuple[float, float] | None,
             capacity: float | None) -> tuple[float, float] | None:
     """What the battery kept and what it lost, in kWh, from the level at both
@@ -365,6 +374,7 @@ def render(
     points: tuple[float, float, datetime | None] | None = None,
     points_per_pound: float | None = None,
     rolling: bool = False,
+    efficiency: float | None = None,
 ) -> str:
     """Build the report text. Telegram-flavoured HTML; delivery strips the tags
     and unescapes it for anything that would show them. `rolling` is a monthly
@@ -458,6 +468,8 @@ def render(
         else:
             net = "Net 0.0 kWh"
         lines += ["", "<b>🔋 Battery</b>", charged, supplied, net]
+        if loss := _loss_text(t, efficiency):
+            lines.append(loss[0].upper() + loss[1:])
         if charge:
             lines.append(f"Peak charge {charge}")
 
@@ -601,6 +613,7 @@ def render_tables(
     rolling: bool = False,
     sales: list[tuple[str, float, float]] | None = None,
     previous: Comparison | None = None,
+    efficiency: float | None = None,
 ) -> str:
     """The report as tables, for Telegram: earnings and the bill, where the
     energy went with the solar, battery and house lines under it, then what
@@ -730,6 +743,8 @@ def render_tables(
             trip = round(100 * f.supplied / (f.supplied + lost))
             energy_notes.append(f"🌡️ About {_kwh(lost)} kWh lost in charging and discharging "
                                 f"(round trip about {trip}%)")
+        if loss := _loss_text(t, efficiency):
+            energy_notes.append(f"🔌 {loss}")
     energy_notes.append(f"🏠 House load: {_kwh(f.house)} kWh"
                         + versus(f"{_kwh(previous.house)} kWh" if previous else ""))
     if f.house > 0:

@@ -47,10 +47,17 @@ _LOGGER = logging.getLogger(__name__)
 
 __all__ = ["FIELDS", "Ledger", "LedgerRead", "statistic_id"]
 
-FIELDS = tuple(f.name for f in fields(Totals))
+# The inverter's loss is worked out when a period is read, from the configured
+# efficiency, so the record stays as measured and a change of efficiency
+# applies to every hour already in it.
+DERIVED = {"inverter_loss"}
+FIELDS = tuple(f.name for f in fields(Totals) if f.name not in DERIVED)
+# Added in 1.9.0: hours recorded before then have no discharge_value, and it is
+# estimated from the hour's own prices when they are read.
+LATER = {"discharge_value"}
 COUNTS = {"priced_buckets", "unpriced_buckets"}
 MONEY = {"home_value", "export_value", "solar_export_value", "battery_export_value", "house_cost",
-         "battery_cost"}
+         "battery_cost", "discharge_value"}
 HOUR = timedelta(hours=1)
 # How long after the hour its last five-minute bucket is safely compiled.
 COMPILE_GRACE = timedelta(seconds=90)
@@ -84,6 +91,22 @@ def _key(row: dict) -> float | None:
         return float(start)
     except (TypeError, ValueError):
         return None
+
+
+def _discharge_value(values: dict[str, float]) -> float:
+    """An estimate of an hour's discharge_value, for an hour recorded before
+    it was: what the battery discharged at the rate the house's solar and
+    battery supply were valued at that hour, or failing that the rate it
+    imported at. Within an hour the rate rarely moves, so this is close."""
+    discharged = values.get("discharged", 0.0)
+    if discharged <= 0:
+        return 0.0
+    supplied = values.get("solar_to_house", 0.0) + values.get("battery_to_house", 0.0)
+    if supplied > 0:
+        return discharged * values.get("home_value", 0.0) / supplied
+    if (imported := values.get("grid_to_house", 0.0)) > 0:
+        return discharged * values.get("house_cost", 0.0) / imported
+    return 0.0
 
 
 class LedgerRead:
@@ -229,9 +252,12 @@ class Ledger:
                     by_hour.setdefault(key, {})[name] = float(row["change"])
         parts = []
         for key, values in by_hour.items():
-            # An hour is only whole with every field written for it.
-            if len(values) != len(FIELDS):
+            # An hour is only whole with every field written for it - bar one
+            # added since, which an older hour never had.
+            if not values.keys() >= set(FIELDS) - LATER:
                 continue
+            if "discharge_value" not in values:
+                values["discharge_value"] = _discharge_value(values)
             hour = Totals(**{name: (int(round(v)) if name in COUNTS else v) for name, v in values.items()})
             parts.append(hour)
             out.hours.add(key)

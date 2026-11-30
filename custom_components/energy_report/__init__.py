@@ -38,6 +38,7 @@ from .const import (
     CONF_FALLBACK_IMPORT_RATE,
     CONF_IMPORT_ENERGY,
     CONF_IMPORT_RATE,
+    CONF_INVERTER_EFFICIENCY,
     CONF_NOTIFY_ENTITIES,
     CONF_NOTIFY_SERVICE,
     CONF_OCTOPOINTS,
@@ -79,8 +80,8 @@ from .const import (
 from .config_flow import delivery_method, notify_service_target
 from .ledger import Ledger, LedgerRead
 from .message import Comparison, charge_text, comparison, peak_text, render, render_tables
-from .report import (add_totals, battery_sales, choose_fallback, first_low, first_peak, sales_by_time,
-                     sales_parts, summarise)
+from .report import (add_totals, battery_sales, choose_fallback, first_low, first_peak, inverter_losses,
+                     sales_by_time, sales_parts, summarise)
 from .statistics import MIXED, collect, counter_over, level_at, level_history
 from .window import COMPARE_DAYS, days_between, is_rolling, previous_window, span_label, window_for
 
@@ -215,7 +216,7 @@ async def build(hass: HomeAssistant, entry: ConfigEntry, period: str,
             extra_ids=extra_ids, power_id=config.get(CONF_PV_POWER),
         )
         fallbacks = _fallbacks(hass, config, collected.buckets)
-        totals = summarise(collected.buckets, *fallbacks)
+        totals = _with_losses(config, summarise(collected.buckets, *fallbacks))
         sales = battery_sales(collected.buckets, *fallbacks)
     else:
         gathered = await _gather(hass, entry, config, start, end, extra_ids=extra_ids,
@@ -262,6 +263,7 @@ async def build(hass: HomeAssistant, entry: ConfigEntry, period: str,
         # Octopoints are worth pence; in any other currency the value is not shown.
         "points_per_pound": OCTOPOINTS_PER_POUND if currency == "£" else None,
         "rolling": is_rolling(period, start, end),
+        "efficiency": _efficiency(config),
     }
     previous = await _compare(hass, entry, config, period, start, end, has_battery, currency)
     span = span_label(period, start, end)
@@ -308,6 +310,8 @@ async def build(hass: HomeAssistant, entry: ConfigEntry, period: str,
         "export_value": round(totals.export_value, 4),
         "house_cost": round(totals.house_cost, 4),
         "battery_cost": round(totals.battery_cost, 4),
+        "inverter_loss": round(totals.inverter_loss, 3),
+        "inverter_efficiency": _efficiency(config),
         "total_earnings": round(totals.total_earnings, 4),
         "standing_charge": None if standing is None else round(standing, 4),
         "octopoints": points[0] if points else None,
@@ -343,6 +347,23 @@ def _energy_ids(config: dict) -> dict[str, str | None]:
         "charged": config.get(CONF_CHARGE_ENERGY),
         "discharged": config.get(CONF_DISCHARGE_ENERGY),
     }
+
+
+def _efficiency(config: dict) -> float | None:
+    """The configured inverter efficiency in %, None when it leaves the
+    reports as measured."""
+    try:
+        value = float(config.get(CONF_INVERTER_EFFICIENCY) or 0)
+    except (TypeError, ValueError):
+        return None
+    return value if 0 < value < 100 else None
+
+
+def _with_losses(config: dict, totals):
+    """A stretch's totals with the inverter's loss counted with the battery,
+    when an efficiency is configured."""
+    efficiency = _efficiency(config)
+    return inverter_losses(totals, efficiency / 100) if efficiency else totals
 
 
 def _fallbacks(hass: HomeAssistant, config: dict, buckets: list) -> tuple[float, float]:
@@ -391,7 +412,10 @@ async def _gather(hass: HomeAssistant, entry: ConfigEntry, config: dict, start: 
                               rate_divisor=1.0, extra_ids=extra_ids, power_id=power_id)
     rest = [b for b in collected.buckets if b.start is None or _hour(b.start) not in recorded.hours]
     fallbacks = _fallbacks(hass, config, rest)
-    totals = add_totals(recorded.totals, summarise(rest, *fallbacks))
+    # The inverter's loss once, over the whole stretch: the hourly record keeps
+    # the flows as measured, so every hour of it, however old, is corrected
+    # the same way as the five minutes beside it.
+    totals = _with_losses(config, add_totals(recorded.totals, summarise(rest, *fallbacks)))
     sales = sales_by_time(recorded.sales + sales_parts(rest, *fallbacks))
     seconds = 3600 * len(recorded.hours) + sum(b.seconds for b in rest)
     return Gathered(collected, totals, sales, seconds)
